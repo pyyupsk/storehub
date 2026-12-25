@@ -1,98 +1,98 @@
+# To release, merge a PR that sets the version in package.json and updates the changelog
+# (`bunx git-cliff --tag vX.Y.Z -o CHANGELOG.md`), then push the tag vX.Y.Z from main.
+# The trusted publisher on npm names this file, so do not rename it.
 name: Release
 
 on:
-  workflow_dispatch:
-    inputs:
-      version:
-        description: Version bump type
-        required: true
-        type: choice
-        options:
-          - patch
-          - minor
-          - major
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 jobs:
-  release:
+  build:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
-      contents: write
-      id-token: write
+      contents: read
     steps:
-      - name: Validate required secrets
-        env:
-          GH_PAT: ${{ secrets.GH_PAT }}
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          if [[ -z "$GH_PAT" || -z "$NPM_TOKEN" ]]; then
-            echo "GH_PAT and NPM_TOKEN secrets are required for release." >&2
-            exit 1
-          fi
-
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-          token: ${{ secrets.GH_PAT }}
+          persist-credentials: false
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          no-cache: true
 
-      - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
-          registry-url: "https://registry.npmjs.org"
+          package-manager-cache: false
 
-      - name: Configure Git
+      - name: Check that the tag matches package.json and is on main
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
+          test "v$(node -p 'require("./package.json").version')" = "$GITHUB_REF_NAME"
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
 
-      - name: Install dependencies
-        run: bun install
+      - run: bun install --frozen-lockfile
+      - run: bun run lint
+      - run: bun run typecheck
+      - run: bun run test
+      - run: bun run build
+      - run: mkdir release && npm pack --pack-destination release
 
-      - name: Build
-        run: bun run build
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package
+          path: release/*.tgz
+          if-no-files-found: error
 
-      - name: Bump version
-        id: version
+  # Runs no project code, because this is the only job that can get an npm token
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+
+      # Trusted publishing needs npm 11.5.1 or later
+      - run: npm install --global npm@latest
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package
+          path: release
+
+      - run: npm publish ./release/*.tgz --access public
+
+  notes:
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - run: npx changelogithub@15
         env:
-          VERSION_TYPE: ${{ inputs.version }}
-        run: |
-          npm version "$VERSION_TYPE" --no-git-tag-version
-          NEW_VERSION=$(node -p "require('./package.json').version")
-          echo "new_version=$NEW_VERSION" >> $GITHUB_OUTPUT
-
-      - name: Generate CHANGELOG
-        env:
-          NEW_VERSION: ${{ steps.version.outputs.new_version }}
-        run: bunx git-cliff --tag "v$NEW_VERSION" -o CHANGELOG.md
-
-      - name: Format CHANGELOG
-        run: |
-          bunx markdownlint-cli2 --fix "CHANGELOG.md"
-          bun run lint:fix
-
-      - name: Publish to npm
-        run: npm publish --provenance --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-          NPM_CONFIG_PROVENANCE: true
-
-      - name: Commit and push changes
-        env:
-          NEW_VERSION: ${{ steps.version.outputs.new_version }}
-        run: |
-          git add package.json CHANGELOG.md
-          git commit -m "chore(release): v$NEW_VERSION"
-          git push origin main
-
-      - name: Create and push tag
-        env:
-          NEW_VERSION: ${{ steps.version.outputs.new_version }}
-        run: |
-          git tag "v$NEW_VERSION"
-          git push origin "v$NEW_VERSION"
-
-      - name: Create GitHub Release
-        run: bunx changelogithub
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
